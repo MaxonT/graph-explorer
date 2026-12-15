@@ -1,0 +1,59 @@
+name: Check Graph Explorer authenticated query
+on:
+  push:
+    branches:
+      - tmp/ci-graph-explorer-2669-query
+permissions:
+  contents: read
+jobs:
+  query:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+      - name: Verify prepared merge
+        run: test "$(git rev-parse HEAD^)" = 331ebe40ed5b500e1e9f4366c13f7a692dc1a641
+      - name: Build Graph Explorer image
+        run: docker build -t graph-explorer-test .
+      - name: Start Graph Explorer, Gremlin Server and nginx
+        run: |
+          docker run -d --name graph-db --network host tinkerpop/gremlin-server:3.8.0
+          docker run -d --name graph-explorer --network host -e PROXY_SERVER_HTTPS_CONNECTION=false -e PROXY_SERVER_PORT=9250 graph-explorer-test
+          printf 'test:%s\n' "$(openssl passwd -apr1 test)" > "$RUNNER_TEMP/graph-users"
+          cat > "$RUNNER_TEMP/nginx-query.conf" <<'EOF'
+          events {}
+          http {
+            server {
+              listen 8080;
+              location /graph/ {
+                auth_basic "Example access control";
+                auth_basic_user_file /etc/nginx/graph-users;
+                proxy_pass http://127.0.0.1:9250/;
+                proxy_read_timeout 300s;
+                client_max_body_size 50m;
+              }
+            }
+          }
+          EOF
+          docker run -d --name graph-nginx --network host -v "$RUNNER_TEMP/nginx-query.conf:/etc/nginx/nginx.conf:ro" -v "$RUNNER_TEMP/graph-users:/etc/nginx/graph-users:ro" nginx:alpine
+          for i in $(seq 1 90); do
+            if curl -fsS -u test:test http://127.0.0.1:8080/graph/status && curl -fsS -o /dev/null -H 'content-type: application/json' --data '{"gremlin":"g.V().count()","language":"gremlin-lang"}' http://127.0.0.1:8182/gremlin; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Verify access control and a real Gremlin query
+        run: |
+          set -eu
+          base=http://127.0.0.1:8080/graph
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$base/status")" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -u test:test "$base/status")" = 200
+          curl -fsS -u test:test -H 'content-type: application/json' -H 'graph-db-connection-url: http://127.0.0.1:8182' --data '{"gremlin":"g.V().count()"}' "$base/gremlin" > "$RUNNER_TEMP/graph-query.json"
+          python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); print(json.dumps(x)); assert x["status"]["code"] == 200; assert x["result"]["data"]' "$RUNNER_TEMP/graph-query.json"
+      - name: Print service logs on failure
+        if: failure()
+        run: |
+          docker logs graph-db || true
+          docker logs graph-explorer || true
+          docker logs graph-nginx || true
